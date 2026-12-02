@@ -175,12 +175,30 @@ bootstrap_long |>
   labs(x = "Bootstrap estimate", y = "Count", title = "Distributions from 5,000 bootstrap samples")
 ```
 
+The R-squared distribution is unimodal, centered near 0.913, and slightly left-skewed. The coefficient ratio is highly non-Normal, with extreme values on both sides: bootstrap precipitation coefficients can approach or cross zero. The full-range histogram compresses its center, so the following plot uses a signed pseudo-log axis to show all estimates more clearly. Axis labels remain in the original ratio units.
+
+```{r ratio-distribution}
+bootstrap_estimates |>
+  ggplot(aes(x = coefficient_ratio)) +
+  geom_histogram(bins = 70, fill = "steelblue", color = "white") +
+  scale_x_continuous(
+    trans = scales::pseudo_log_trans(sigma = 100),
+    breaks = c(-100000, -10000, -1000, 0, 1000, 10000, 100000, 1000000),
+    labels = scales::label_number(scale_cut = scales::cut_short_scale())
+  ) +
+  labs(
+    x = "Coefficient ratio: tmin / prcp (signed pseudo-log scale)",
+    y = "Count", title = "Long tails in the coefficient ratio",
+    subtitle = "All 5,000 estimates retained; bins are on the transformed scale"
+  )
+```
+
 ```{r bootstrap-interval-values, include=FALSE}
 r2_ci = bootstrap_ci |> filter(quantity == "r_squared")
 ratio_ci = bootstrap_ci |> filter(quantity == "coefficient_ratio")
 ```
 
-The 95% percentile interval for R squared is (`r round(r2_ci$ci_lower, 3)`, `r round(r2_ci$ci_upper, 3)`); the corresponding interval for the coefficient ratio is (`r round(ratio_ci$ci_lower, 3)`, `r round(ratio_ci$ci_upper, 3)`). Both intervals use all 5,000 estimates without trimming.
+The 95% percentile interval for R squared is (`r round(r2_ci$ci_lower, 3)`, `r round(r2_ci$ci_upper, 3)`); the corresponding interval for the coefficient ratio is (`r round(ratio_ci$ci_lower, 3)`, `r round(ratio_ci$ci_upper, 3)`). Both intervals use all 5,000 estimates without trimming. The ratio interval is unstable because its denominator is poorly separated from zero; it should not be interpreted as a precise, approximately Normal estimate.
 
 ## Problem 3
 
@@ -239,6 +257,8 @@ birthweight_df |>
   labs(x = "Fitted birthweight (grams)", y = "Residual (grams)",
        title = "Residuals against fitted birthweight")
 ```
+
+Residuals are centered near zero over the densely populated fitted range, but the smooth curve bends upward at low fitted values and downward at the upper end. Several large positive residuals and a few implausibly low fitted values indicate poor fit for unusual infants. The additive linear model is therefore an approximation, particularly at the extremes.
 
 ### Cross-validation
 
