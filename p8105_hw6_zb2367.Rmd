@@ -1,0 +1,308 @@
+---
+title: "P8105 Homework 6"
+author: "Zheming Bao (zb2367)"
+output: github_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(modelr)
+library(p8105.datasets)
+
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE,
+  fig.width = 7, fig.asp = .65, out.width = "90%"
+)
+theme_set(theme_minimal(base_size = 12) + theme(legend.position = "bottom"))
+```
+
+## Problem 1
+
+I define a solved homicide as one closed by arrest. Cases closed without arrest and open cases are classified as unsolved. I exclude the four specified city labels, restrict race to Black or White, and remove observations with missing age or unknown sex. Female and White are the reference categories.
+
+```{r homicide-cleaning}
+homicide_raw = read_csv(
+  "data/homicide-data.csv", na = c("", "NA", "Unknown"),
+  show_col_types = FALSE
+)
+
+homicide_eligible =
+  homicide_raw |>
+  mutate(
+    city_state = str_c(city, state, sep = ", "),
+    resolved = as.numeric(disposition == "Closed by arrest"),
+    victim_age = as.numeric(victim_age)
+  ) |>
+  filter(
+    !city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL"),
+    victim_race %in% c("White", "Black")
+  )
+
+homicide_df =
+  homicide_eligible |>
+  mutate(
+    victim_sex = factor(victim_sex, levels = c("Female", "Male")),
+    victim_race = factor(victim_race, levels = c("White", "Black"))
+  ) |>
+  drop_na(resolved, victim_age, victim_sex, victim_race)
+
+tibble(
+  stage = c("Original data", "Eligible cities and races", "Complete analysis data"),
+  observations = c(nrow(homicide_raw), nrow(homicide_eligible), nrow(homicide_df))
+) |>
+  knitr::kable()
+```
+
+### Baltimore
+
+```{r baltimore-model}
+baltimore_df = homicide_df |> filter(city_state == "Baltimore, MD")
+baltimore_fit = glm(
+  resolved ~ victim_age + victim_sex + victim_race,
+  data = baltimore_df, family = binomial()
+)
+
+baltimore_or =
+  broom::tidy(baltimore_fit, conf.int = TRUE, exponentiate = TRUE) |>
+  filter(term == "victim_sexMale") |>
+  select(term, estimate, conf.low, conf.high)
+
+baltimore_or |>
+  knitr::kable(digits = 3, col.names = c("Comparison", "Adjusted OR", "95% CI lower", "95% CI upper"))
+```
+
+Among `r nrow(baltimore_df)` complete observations in Baltimore, the adjusted odds ratio for male versus female victims is `r round(baltimore_or$estimate, 3)` (95% CI: `r round(baltimore_or$conf.low, 3)` to `r round(baltimore_or$conf.high, 3)`). Holding age and race fixed, homicides involving male victims have lower odds of being solved. These are associations, not causal effects. Confidence limits are profile-likelihood limits from `broom::tidy()`.
+
+### All cities
+
+```{r city-models}
+city_results =
+  homicide_df |>
+  nest(datasets = -city_state) |>
+  mutate(
+    fits = map(datasets, \(df) glm(
+      resolved ~ victim_age + victim_sex + victim_race,
+      data = df, family = binomial()
+    )),
+    results = map(fits, \(fit) broom::tidy(
+      fit, conf.int = TRUE, exponentiate = TRUE
+    ))
+  ) |>
+  select(city_state, results) |>
+  unnest(results) |>
+  filter(term == "victim_sexMale") |>
+  select(city_state, estimate, conf.low, conf.high) |>
+  arrange(estimate)
+```
+
+```{r city-or-plot, fig.height=10, fig.width=8, fig.asp=NULL}
+city_results |>
+  mutate(city_state = fct_reorder(city_state, estimate)) |>
+  ggplot(aes(x = estimate, y = city_state)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_segment(aes(x = conf.low, xend = conf.high, yend = city_state)) +
+  geom_point(color = "steelblue4", size = 2) +
+  scale_x_log10() +
+  labs(
+    x = "Adjusted odds ratio (male vs female), log scale", y = NULL,
+    title = "Odds of solving a homicide by city",
+    subtitle = "Adjusted for victim age and race; points and 95% confidence intervals"
+  )
+```
+
+Of `r nrow(city_results)` cities, `r sum(city_results$estimate < 1)` have estimated odds ratios below one, and `r sum(city_results$conf.high < 1)` have intervals entirely below one. `r city_results$city_state[1]` has the smallest estimate; `r city_results$city_state[nrow(city_results)]` has the largest. Many intervals overlap one, so the direction is uncertain in those cities. Wide intervals indicate less precise estimates; these pointwise intervals do not adjust for multiple comparisons.
+
+## Problem 2
+
+The package contains multiple stations. I select Central Park, NY, before fitting the model and retain the original precipitation units. Here, beta 1 is the coefficient of `tmin` and beta 2 is the coefficient of `prcp`.
+
+```{r weather-data}
+data("weather_df")
+weather_central = weather_df |> filter(name == "CentralPark_NY")
+weather_analysis = weather_central |> select(tmax, tmin, prcp) |> drop_na()
+weather_fit = lm(tmax ~ tmin + prcp, data = weather_analysis)
+
+broom::tidy(weather_fit) |> knitr::kable(digits = 4)
+```
+
+There are `r nrow(weather_central)` Central Park records from `r min(weather_central$date)` to `r max(weather_central$date)`. Complete-case analysis retains `r nrow(weather_analysis)` records. I resample days with replacement 5,000 times, fitting the same regression each time. This ordinary bootstrap treats days as independent; serial dependence could affect its uncertainty estimates.
+
+```{r weather-bootstrap}
+set.seed(2367)
+weather_bootstrap =
+  weather_analysis |>
+  modelr::bootstrap(n = 5000) |>
+  mutate(
+    fits = map(strap, \(df) lm(tmax ~ tmin + prcp, data = df)),
+    r_squared = map_dbl(fits, \(fit) broom::glance(fit)$r.squared),
+    results = map(fits, broom::tidy)
+  )
+
+bootstrap_estimates =
+  weather_bootstrap |>
+  select(.id, r_squared, results) |>
+  unnest(results) |>
+  filter(term %in% c("tmin", "prcp")) |>
+  select(.id, r_squared, term, estimate) |>
+  pivot_wider(names_from = term, values_from = estimate) |>
+  mutate(coefficient_ratio = tmin / prcp)
+
+bootstrap_long =
+  bootstrap_estimates |>
+  select(.id, r_squared, coefficient_ratio) |>
+  pivot_longer(-.id, names_to = "quantity", values_to = "estimate")
+
+bootstrap_ci =
+  bootstrap_long |>
+  group_by(quantity) |>
+  summarize(
+    median = median(estimate),
+    ci_lower = quantile(estimate, .025),
+    ci_upper = quantile(estimate, .975),
+    .groups = "drop"
+  )
+
+bootstrap_ci |> knitr::kable(digits = 3)
+```
+
+```{r bootstrap-distributions, fig.width=9}
+bootstrap_long |>
+  ggplot(aes(x = estimate)) +
+  geom_histogram(bins = 60, fill = "steelblue", color = "white") +
+  facet_wrap(~quantity, scales = "free", labeller = as_labeller(c(
+    coefficient_ratio = "Coefficient ratio: tmin / prcp", r_squared = "R squared"
+  ))) +
+  labs(x = "Bootstrap estimate", y = "Count", title = "Distributions from 5,000 bootstrap samples")
+```
+
+```{r bootstrap-interval-values, include=FALSE}
+r2_ci = bootstrap_ci |> filter(quantity == "r_squared")
+ratio_ci = bootstrap_ci |> filter(quantity == "coefficient_ratio")
+```
+
+The 95% percentile interval for R squared is (`r round(r2_ci$ci_lower, 3)`, `r round(r2_ci$ci_upper, 3)`); the corresponding interval for the coefficient ratio is (`r round(ratio_ci$ci_lower, 3)`, `r round(ratio_ci$ci_upper, 3)`). Both intervals use all 5,000 estimates without trimming.
+
+## Problem 3
+
+### Data cleaning and model proposal
+
+```{r birthweight-cleaning}
+birthweight_raw = read_csv("data/birthweight.csv", show_col_types = FALSE)
+
+missing_summary =
+  birthweight_raw |>
+  summarize(across(everything(), \(x) sum(is.na(x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing")
+
+birthweight_df =
+  birthweight_raw |>
+  mutate(
+    babysex = factor(babysex, levels = c(1, 2), labels = c("Male", "Female")),
+    frace = factor(frace, levels = c(1, 2, 3, 4, 8, 9),
+                   labels = c("White", "Black", "Asian", "Puerto Rican", "Other", "Unknown")),
+    mrace = factor(mrace, levels = c(1, 2, 3, 4, 8),
+                   labels = c("White", "Black", "Asian", "Puerto Rican", "Other")),
+    malform = factor(malform, levels = c(0, 1), labels = c("Absent", "Present"))
+  )
+
+tibble(
+  observations = nrow(birthweight_df),
+  variables = ncol(birthweight_df),
+  missing_values = sum(missing_summary$missing),
+  missing_after_recoding = sum(is.na(birthweight_df))
+) |> knitr::kable()
+```
+
+All `r nrow(birthweight_df)` records are complete. Variable names are already lowercase and descriptive. Infant sex, parental race, and malformation status are factors; counts such as parity remain numeric.
+
+I propose an additive model using head circumference, length, gestational age, infant sex, maternal height, pre-pregnancy weight, and smoking. Infant size and gestational age describe growth, maternal size represents maternal body size, and smoking may be associated with reduced growth. I specify these predictors before comparing test errors, without stepwise selection. Because head circumference and length are measured at birth, this is a model for birthweight at delivery, not a prenatal forecasting model.
+
+```{r proposed-model}
+proposed_fit = lm(
+  bwt ~ bhead + blength + gaweeks + babysex + mheight + ppwt + smoken,
+  data = birthweight_df
+)
+
+broom::tidy(proposed_fit) |>
+  select(term, estimate, std.error, p.value) |>
+  knitr::kable(digits = 3)
+```
+
+```{r residual-plot}
+birthweight_df |>
+  add_predictions(proposed_fit) |>
+  add_residuals(proposed_fit) |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = .25, size = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", se = FALSE, color = "steelblue4") +
+  labs(x = "Fitted birthweight (grams)", y = "Residual (grams)",
+       title = "Residuals against fitted birthweight")
+```
+
+### Cross-validation
+
+I use 100 Monte Carlo splits, each with 80% training and 20% testing observations. All three models use the same splits, and every model is refitted using only its training data. The interaction model includes all main effects, all two-way interactions, and the three-way interaction among head circumference, length, and infant sex.
+
+```{r cross-validation}
+set.seed(2368)
+cv_df =
+  crossv_mc(birthweight_df, 100, test = .2) |>
+  mutate(
+    train = map(train, as_tibble),
+    test = map(test, as_tibble)
+  ) |>
+  mutate(
+    proposed_fit = map(train, \(df) lm(
+      bwt ~ bhead + blength + gaweeks + babysex + mheight + ppwt + smoken,
+      data = df
+    )),
+    simple_fit = map(train, \(df) lm(bwt ~ blength + gaweeks, data = df)),
+    interaction_fit = map(train, \(df) lm(bwt ~ bhead * blength * babysex, data = df))
+  ) |>
+  mutate(
+    rmse_proposed = map2_dbl(proposed_fit, test, rmse),
+    rmse_simple = map2_dbl(simple_fit, test, rmse),
+    rmse_interaction = map2_dbl(interaction_fit, test, rmse)
+  )
+
+cv_results =
+  cv_df |>
+  select(.id, starts_with("rmse_")) |>
+  pivot_longer(-.id, names_to = "model", names_prefix = "rmse_", values_to = "rmse")
+
+cv_summary =
+  cv_results |>
+  group_by(model) |>
+  summarize(mean_rmse = mean(rmse), sd_rmse = sd(rmse), median_rmse = median(rmse),
+            .groups = "drop") |>
+  arrange(mean_rmse)
+
+cv_summary |>
+  knitr::kable(digits = 1, col.names = c("Model", "Mean RMSE (g)", "SD (g)", "Median (g)"))
+```
+
+```{r rmse-plot}
+cv_results |>
+  mutate(model = fct_reorder(model, rmse, .fun = mean)) |>
+  ggplot(aes(x = model, y = rmse)) +
+  geom_violin(fill = "lightblue", alpha = .6) +
+  geom_boxplot(width = .15, outlier.shape = NA) +
+  labs(x = "Model", y = "Test RMSE (grams)", title = "Prediction error on the same 100 test splits")
+```
+
+```{r paired-comparison}
+cv_df |>
+  summarize(
+    proposed_minus_simple = mean(rmse_proposed - rmse_simple),
+    proposed_minus_interaction = mean(rmse_proposed - rmse_interaction),
+    proposed_beats_interaction = mean(rmse_proposed < rmse_interaction)
+  ) |>
+  knitr::kable(digits = 3)
+```
+
+The `r cv_summary$model[1]` model has the lowest mean test RMSE (`r round(cv_summary$mean_rmse[1], 1)` grams). The paired mean differences above compare models on identical test observations; a negative difference favors the proposed model. The proposed model beats the interaction model in `r sum(cv_df$rmse_proposed < cv_df$rmse_interaction)` of 100 splits. The split-to-split standard deviations describe variability in prediction error, not standard errors from independent samples, since the test sets overlap.
+
+## Sources
+
+The analysis follows [Homework 6](https://p8105.com/homework_6.html), the [style rubric](https://p8105.com/homework_style_rubric.html), and the instructor's [linear models, cross-validation, and bootstrap examples](https://github.com/P8105/linear_models). Homicide data are from [The Washington Post](https://github.com/washingtonpost/data-homicides); birthweight data are from [P8105](https://p8105.com/data/birthweight.csv).
